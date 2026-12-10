@@ -71,7 +71,7 @@ m^{*}=\textrm{argmin}_m \left[\mathcal{L}(m)\right].
 ## Tests
 Operators are tested for adjoint consistency (the dot-product test)
 ```math
-<x, Ay> = <y, A^T x>
+<x, Ay> = <y, A^T x>.
 ```
 Whilst objective functions are tested for correctness in the numerical derivative,
 ```math
@@ -153,12 +153,17 @@ There is alot more to say here, better models of epidemics are SEIR which includ
 
 From an inverse problems point of view we can pose the problem of regularly sampling say 10% of the population to estimate $\widehat{I}_t$. Then fit a modelled $I_t$ to $\widehat{I}_t$ in order to get the parameters $I_0, \alpha, \beta$. This will then determine the course of the epidemic. This of course owes alot to events happening in the world when I first started planning this library!  This is a highly nonlinear inverse problem which is explored in ```sir_inference.py```.
 
-## Research Notes
+## Future research and ML extensions
 
-[Machine Learning in Inverse Problems](notes/ML_IP2.pdf): A theoretical and experimental roadmap comparing three paradigms for learned inversion,
+[Gaussian mixture models for Hyperspectral reconstruction from RGB data](notes/HSI_GMM2.pdf): Experimental roadmap comparing prior estimation from a Gaussian mixture model to conventional reconstruction with a TV constraint
+- Variational autoencodes represent a key generalization of GMMs
+- Network unrolling is a natural generalization of TV constraint
+- Analyzing tradeoffs under the present scheme presents a framework for directing future research when extending to machine learned priors.
+
+[Machine Learning in Inverse Problems](notes/ML_IP2.pdf): A theoretical and experimental roadmap comparing three paradigms for learned inversion against classical regularized solvers in NLOPS.
  - Fully supervised regression
  - Variational Autoencoders (with Gaussian and sparse Laplacian priors)
- - ADMM network unrolling—against classical regularized solvers in NLOPS.
+ - ADMM network unrolling
 
 ## C++ operator support with Pybind11
  
@@ -211,12 +216,12 @@ A very simple solver test calling the C++ operators is found at `tests/test_solv
 - More complete constraint handling in ```admm.py```
 - Multi-stage SIR, SEIR model. Improve results with additional $\widehat{R}$ dataset.
 - Link Euler-Maruyama to inverse problems for market calibration.
+- Mock up some basic ML extensions, see [Machine Learning in Inverse Problems](notes/ML_IP2.pdf). 
 
 ## Installation
 ```
 conda env create -f environment.yml
 ```
-
 ```
 conda activate nlops
 ```

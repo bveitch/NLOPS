@@ -1,0 +1,460 @@
+\documentclass[12pt]{article}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{amsthm} 
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{bm}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\trace}{tr}
+\DeclareMathOperator*{\soft}{soft}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,      
+    urlcolor=cyan,
+    citecolor=green,
+    pdfpagemode=FullScreen,
+}
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{rant}[theorem]{Rant}
+\newcommand{\bibTitle}[1]{``#1''}
+\begin{document}
+\title{Gaussian mixture models for Hyperspectral reconstruction from RGB data}
+\author{B.H. Veitch}
+\maketitle
+\section{Introduction}
+These notes describe a mathematical recipe for Hyperspectral reconstruction from RGB images. Since RGB data consists of three channels across the visual spectrum and Hyperspectral images can consist of hundreds of channels, the problem is severely underdetermined. Furthermore, metamers are regularly observed in nature, materials having the same RGB response. Mathematically, this means the reconstruction is ill-posed and there are hard limits on what can be discovered spectrally from these measurements alone.
+
+On the other hand, typically a great deal can be known about a scene a-priori and from its spatial context. I am not proposing a computational rival to the human visual system (that is certainly an ambitious project!), however, we seem to have a capacity to recognize colours, `orange', `yellow', `indigo', various shades and textures and changes in reflectance and illuminant across a scene. The perspective of these notes is that by encoding some of that knowledge into the reconstruction algorithm we can better constrain the inversion and improve performance.
+   
+A state of the art approach to this problem would likely pose some combination of deep network unrolling for understanding spatial texture and variational inference for detecting metamers. In practice, these advanced techniques can give unpredictable performance and are difficult to test from an off the cuff implementation. I will proceed with a simpler Gaussian mixture model with a spatial regularization constraint. Whilst this is unlikely to give state of the art performance, it has the advantage of being analytically tractable, does not require large amounts of training data (difficult to obtain for Hyperspectral images) and does not make ad-hoc assumptions of network architecture. Having established this baseline, we would then be in a position to conduct an ablation study by extending the mixture model to a variational auto-encoder or replacing the spatial constraint solver by an unrolled network. 
+
+\subsection{Notation}
+\begin{center}
+\begin{tabular}{ c | c | c}
+ Symbol & Description & Shape \\
+ \hline 
+ $d$ & Data  & $|d|$ \\  
+ $m$ & Model & $|m|$ \\
+ $\Phi$ & Sensing Matrix & $(|m|, |d|)$\\
+ $R$    & Regularizer  & \\
+ $n$ & Number of samples/pixels & \\
+ $n_{\lambda}$ & Number of Hyperspectral channels & \\
+ $\lambda$ & optical wavelength & \\
+ $K$ & Number of mixtures & \\ 	 
+ $\mathcal{J}$ & Data misfit & \\ 
+ $ \mu, \sigma$ & Mean and variance of Gaussian & 
+\end{tabular}
+\end{center}
+
+\section{Inverse problem formulation}\label{sec:foundation}
+The typical inverse problem consists of determining a model, $m$, from a set of data, $d$, where $d$ can be simulated from $m$ by a sensing matrix,
+\begin{equation}
+d=\Phi m + \epsilon.\label{eqn:formulate_d}
+\end{equation}
+In this form, a solution can be determined in principle from the normal equations,
+\begin{equation}
+m_{*}=(\Phi^T\Phi)^{-1}\Phi^T d.\label{eqn:normal_base}
+\end{equation}
+Equation \ref{eqn:normal_base} will give poor performance for several reasons,
+\begin{itemize}
+\item 
+$|m_\lambda|>>3$, so the problem is ill-posed. Many spectra will fit $d$ exactly. We will detect metamers not the true spectra.
+\item 
+Typically, we want an objects reflectance. Equation \ref{eqn:normal_base} presents no guard against this.
+\item
+Spatial coherence. Typically the spectra of one pixel should be close to its neighbour. In truth the validity of this constraint depends on the context. For example this assumption is definitely true if scanning a uniform sheet of metal but what about a patch of grass? One begins to see the difficulty of the hyperspectral reconstruction problem. Regardless of a texture map, equation \ref{eqn:normal_base} is missing a spatial coherence constraint.   
+\end{itemize}
+The great advantage of \ref{eqn:normal_base} is performance. It can be computed rapidly on modern hardware, particularly if the Matrix Inversion Lemma (Sherman - Morrison formula, Woodbury Identity) is used. 
+\begin{lemma}\label{lem:matrix_inv_trick}
+Given $P$ and $A$ when all inverse exist, 
+\begin{equation}
+(P+\lambda A^T A)^{-1}=P^{-1}-\lambda P^{-1}A^T(I+\lambda AP^{-1}A^T)^{-1}AP^{-1}.
+\end{equation}
+\end{lemma}
+If $A$ has shape $(m,n)$ with $n > m$ and $P^{-1}$ can be precomputed, then the inverse on the left is $(n,n)$ whilst the inverse on the right is smaller $(m,m)$ and reads $P^{-1}$ from cache. This is an efficiency gain.  
+  
+The tools of numerical optimization provide an immediate recipe for addressing missing constraints. We pose the revised objective function,
+\begin{equation}
+\mathcal{J}=\frac{1}{2}\|d-\Phi m \|_2^2 + \alpha R(m)+\beta \textrm{TV}(m). \label{eqn:TV_general}
+\end{equation}
+Here, $R$ is the reflectance bound,
+\begin{equation}
+R(m)=
+\begin{cases}
+-m, \hspace{0.3cm} &\textrm{for $m <0$},\\
+0,  \hspace{0.3cm} &\textrm{for $0< m <1$},\\
+m-1, \hspace{0.3cm} &\textrm{for $m >1$}.
+\end{cases}
+\end{equation}
+$\textrm{TV}$ is the total-variation, this has various flavours but typically the isotropic TV is used,
+\begin{equation}
+\textrm{TV}(m) =\sqrt{D_x^2  m+D_y^2 m}.
+\end{equation} 
+\subsection{Bayesian formulation and the role of priors}\label{sec:bayes}
+Constraints can also be interpreted as the prior knowledge of the model. Under Bayes' rule, the likelihood of the joint data and model can be expressed as,
+\begin{equation}
+p(d,m)=p(d | m) p(m).\label{eqn:jointdistr}
+\end{equation}
+Given this, we can determine the likelihood of the data by marginalization,
+\begin{equation}
+p(d)=\int_m p(d|m)p(m) dm.\label{eqn:datadistr}
+\end{equation}
+The Bayesian formulation provides a principled approach to formulating the inverse problem. To see this, imagine we have acquired a set of $n$ model-data pairs $\{ m_{i},d_{i}; i \in [n]\}$. We want to fit a distribution to this data and then use the knowledge of that distribution to guide a reconstruction algorithm. I will assume that,
+\begin{enumerate}
+\item \label{assum:noise_normal} The noise term, $\epsilon$, is normally distributed, 
+\begin{equation}
+\epsilon \sim \mathcal{N}(0, \Sigma_d).
+\end{equation}
+
+\item \label{assum:prior_normal} The model is sampled from a Normal distribution,
+\begin{equation}
+m \sim \mathcal{N}(\mu_m, \Sigma_m)\times \exp{(-\beta \textrm{TV}(m))}.
+\end{equation}
+As we shall see the role of the exponential here is to apply some spatial conditioning. It is similar to a Laplacian distribution.
+\end{enumerate}
+then, the log-joint probability is,
+\begin{equation}
+\log{  p(m,d)} = \log{p(d|m)}+\log{p(m)},
+\end{equation} 
+and so,
+\begin{align}
+\log{ p(m,d)} =& -\frac{1}{2}\left[\|d-\Phi m\|_{\Sigma_d^{-1}}^2+\|m-\mu_m\|_{\Sigma_m^{-1}}^2\right] \nonumber\\
+&-\beta \textrm{TV}(m)- \frac{n}{2}\log{|\Sigma_d|} - \frac{n}{2}\log{|\Sigma_m|}
+\end{align}
+where $\|\cdot \|_{Q}$ denotes the Mahalanobis norm,
+\begin{equation}
+\|x\|_{Q}=\sqrt{x^T Qx}.
+\end{equation}
+This defines the loss function,
+\begin{align}
+\mathcal{L}&=\frac{1}{2}\|d-\Phi m\|_{\Sigma_d^{-1}}^2+\|m-\mu_m\|_{\Sigma_m^{-1}}^2 \nonumber\\
+&+ \beta \textrm{TV}(m)+\frac{n}{2}\log{|\Sigma_d|} + \frac{n}{2}\log{|\Sigma_m|}.
+\end{align}
+The goal of `training' here is to minimize $\mathcal{L}$ to determine the parameters, $\mu_m, \Sigma_m, \Sigma_d$. This is analytically tractable and we find that,
+\begin{align}
+\frac{\partial \mathcal{L}}{\partial \mu_m}&=\Sigma_m^{-1}(\sum_i m_i - n \mu_m),\\
+\frac{\partial \mathcal{L}}{\partial \Sigma_m^{-1}}&=\sum_i (m_i-\mu_m)(m_i-\mu_m)^T-n\Sigma_m,\\
+\frac{\partial \mathcal{L}}{\partial \Sigma_d^{-1}}&=\sum_i (d_i-\Phi m_i)(d_i-\Phi m_i)^T-n\Sigma_d.
+\end{align}
+At the minimum these three gradients are zero, and we have found,
+\begin{align}
+\mu_m &= \mathbb{E}[m],\\
+\Sigma_m & =\mathbb{E}[(m-\mu_m)(m-\mu_m)^T],\\
+\Sigma_d & = \mathbb{E}[(d-\Phi m)(d-\Phi m)^T].
+\end{align}
+This intuitive result just says that $\mu_m$ is the average of the $m$ measurements, $\Sigma_m$ is the covariance of $m$, whilst $\Sigma_d$ is the covariance of the data residual. This represents the simplest version of what we could call `supervised learning' for the reconstruction problem. Once $\mu_m$, $\Sigma_m$, $\Sigma_d$ have been computed for the training set $\{m, d\}$ (a trivial task!), we reconstruct $m$ from a new $d$ measurement by minimizing,
+\begin{equation}
+\mathcal{J}=\frac{1}{2} \| W_d(d - \Phi m) \|_2^2 +\frac{1}{2} \|W_m(m-\mu_m)\|_2^2+\beta \textrm{TV}(m).\label{eqn:TV_l2_constraint}
+\end{equation}
+Here $W_d$ and $W_m$ represent the Cholesky factors of $\Sigma_d^{-1}$ and $\Sigma_m^{-1}$ respectively. We will return to a generalization of this approach using a Gaussian mixture model in section \ref{sec:gmm}. We note that \ref{eqn:TV_l2_constraint} is very similar to \ref{eqn:TV_general}, and the only difference is that the reflectance bound has been replaced with a simple L2 prior. This means we have lost the hard constraint that $m$ is a true reflectance, which is only natural since the assumption of the spectral normal distribution did not include this. However, if the $m$ training samples satisfy this constraint, so will the mean $\mu_m$, so in practice this constraint is present, albeit without a strict guarantee.  
+\section{Inverse problems under TV constraints}\label{sec:admm}
+In this section I shall take a break from the main task of posing inverse problems and look at the ADMM algorithm; an important general method for solving equation \ref{eqn:TV_general}. Boyd pages 44 and 45. It is very helpful to separate the operator on the sparse constraint from the general L2 objective function. That is, we wish to find the minimum of  
+\begin{equation}
+\mathcal{J}(m,\bm{\eta}) = \frac{1}{2}\| d - \Phi m\|_2^2 +\beta \|\bm{\eta}\|_1 \hspace{0.2cm} \textrm{s.t. $\bm{\eta} =\bm{\nabla} m$.}
+\end{equation}
+Here,
+\begin{equation}
+\bm{\eta} = \left[
+\begin{array}{c}
+\eta_x \\
+\eta_y
+\end{array}
+\right],
+\hspace{0.3cm}
+\bm{\nabla} = \left[
+\begin{array}{c}
+D_x \\
+D_y
+\end{array}
+\right]
+\end{equation}
+and $\|\cdot \|_1$ denotes the group Lasso,
+\begin{equation}
+\|\bm{x}\|_1= \sum_i \|x_i\|_2
+\end{equation}
+The ADMM formulation is ,
+\begin{equation}
+\mathcal{J}(m,\bm{\eta}, \bm{\xi}) = \frac{1}{2}\| d - \Phi m\|_2^2 +\beta \|\bm{\eta}\|_1 +\bm{\xi}^T(\bm{\eta} - \bm{\nabla} m)+\frac{\rho}{2}\|\bm{\eta} -\bm{\nabla} m\|_2^2. \label{eqn:m_eta_hqs}
+\end{equation}
+
+The iterations of ADMM \cite{admm} are,
+\begin{align}
+m^{[k+1]}&=\argmin_{m} \mathcal{J}(m,\eta^{[k]},\xi^{[k]}),\label{eqn:m_iterate}\\
+\bm{\eta}^{[k+1]}&=\argmin_{\eta} \mathcal{J}(m^{[k+1]},\eta, \bm{\xi}^{[k]}),\label{eqn:etaR_iterate}\\
+\bm{\xi}^{[k+1]}&=\bm{\xi}^{[k]}+\rho(\bm{\eta}^{[k+1]}-\bm{\nabla}m^{[k+1]}),\label{eqn:xiR_iterate}
+\end{align} 
+Of these, equation \ref{eqn:m_iterate} is a classical regularized least-squares problem,
+\begin{equation}
+m^{[k+1]}=\left(\Phi^T\Phi + \rho \bm{\nabla}^T \bm{\nabla}\right)^{-1}\left[\Phi^T d+\rho \bm{\nabla}^T (\bm{\eta}^{[k]}+\bm{\xi}^{[k]})\right].\label{eqn:m_update}
+\end{equation}
+Equation \ref{eqn:m_update} is perhaps best computed in the Fourier domain, but this required zero-padding to protect against wrap-around artifacts.
+The $\eta$-iterate (\ref{eqn:etaR_iterate}) is,
+\begin{equation}
+\bm{\eta}^{[k+1]}=\argmin_{\eta} \left[\beta \|\bm{\eta}\|_1 +\bm{\xi}^{[k]T}(\bm{\eta} - \bm{\nabla} m^{[k+1]})+\frac{\rho}{2}\|\bm{\eta} -\bm{\nabla} m^{[k+1]}\|_2^2\right].
+\end{equation}
+This defines the proximal operator,
+\begin{equation}
+\bm{\eta}^{[k+1]}=S_{\frac{\lambda}{\rho}}(\nabla m^{[k+1]}-\bm{\xi}^{[k]}/\rho),
+\end{equation}
+where
+\begin{equation}
+S_a(\bm{x})=\left(1-\frac{a}{|\bm{x}|}\right)\bm{x}.
+\end{equation}
+Check this equation!!
+
+\section{Gaussian mixture models}\label{sec:gmm}
+Having played around with the \cite{admm} algorithm it is time to look at extensions of the Gaussian model originally posed in section \ref{sec:bayes}. A full extension of the Gaussian model would take us into the land of variational autoencoders. These can be difficult to train and many find their performance disappointing. 
+\newline
+\begin{rant}
+Whether such disappointments are a feature of the data, architecture choice or statistical theory can be difficult to ascertain. For this reason, I will pose a simpler model which preserves many of the analytical properties of the simple Gaussian posed in section \ref{sec:bayes}. When things are analytically tractable involving known special functions, programs become easier to debug and expected performance is clearer. A sum of exponentials should look like a sum of exponentials. A stack of convnets looks, almost by definition, like pretty much anything! 
+\end{rant}
+
+\subsection{Calibrating spectral priors from a mixture of Gaussians} \label{sec:calibration} 
+Suppose we are given $n$ samples of model-data pairs. As before, the joint distribution is given by
+\begin{equation}
+p(d, m)=p(d | m) p(m).\label{eqn:Bayes_pmd}
+\end{equation}   
+We shall keep the normal distribution assumption on the data residual,
+\begin{equation}
+d\sim \mathcal{N}(\Phi m, \Sigma_d)
+\end{equation}
+However, we shall assume that $m$ is now a mixture of Gaussians whose parameters are to be determined. 
+\begin{equation}
+p(m|z_{i})\sim \mathcal{N}(\mu_i, \Sigma_i),
+\end{equation}
+and
+\begin{equation}
+p(z_{i}) = \phi_i.
+\end{equation}
+Therefore,
+\begin{equation}
+p(m) = \sum_i p(m|z_i)p(z_i).
+\end{equation}
+It is worth noting that this means that,
+\begin{equation}
+p(z_i|m) = \frac{p(m|z_i)p(z_i)}{p(m)}=\frac{p(m|z_i)p(z_i)}{ \sum_i p(m|z_i)p(z_i)}.\label{eqn:posterior}
+\end{equation}
+We want to find the values of the parameters $\phi_i$, $\mu_i$, $\Sigma_i$, and $\Sigma_d$ which \textbf{maximize} the log of the joint probability. This is,
+\begin{equation}
+\log{p(m,d)}=\log{p(d|m)}+\log{\sum_i p(m|z_i)p(z_i)}.
+\end{equation}
+The presence of the logarithm outside the sum creates a headache. However, all is not lost yet. 
+
+Progress is made by considering the Evidence lower bound, for any probability distribution $q$,
+\begin{align}
+\mathcal{L}_m&=\sum_{i} q(z_i | m) \log{\left(\frac{p(m,z_i)}{q(z_i |  m)}\right)},\nonumber\\
+&=\mathbb{E}_{z_i \sim q}\log {\left(\frac{p(m,z_i)}{q(z_i | m)}\right)},
+\end{align}
+We can see from Jensen's inequality,
+\begin{equation}
+\log(\mathbb{E}[x]) \ge \mathbb{E}[\log(x)],
+\end{equation}
+that,
+\begin{equation}
+\log(p(m)) \ge \mathcal{L}.\label{eqn:bound}
+\end{equation}
+Equation \ref{eqn:bound} explains why $\mathcal{L}$ is the `evidence lower bound', ELBO. However, it is instructive to approach the ELBO through the Kullback-Leibler divergence, 
+\begin{align}
+\mathcal{L}_m&=\mathbb{E}_{z_i \sim q}\log {\left(\frac{p(m, z_i)}{p(m)} \times \frac{p(m)}{q(z_i | m)}\right)},\nonumber\\
+&=\mathbb{E}_{z \sim q}\log {\left(\frac{p(z_i  | m)}{q(z_i | m)} \times p(m)\right)},\nonumber\\
+&=-D_{KL}[q(z_i | m)\|p(z_i|m)]+\log {p(m)}.
+\end{align}
+This last equation tells us two things. Firstly, since the Kullback-Leibler divergence is non-negative, it establishes the bound we already established from Jensen's inequality. Secondly, it says the ELBO will converge to the log-likelihood when the distribution $q$ converges to the true `posterior' distribution $ p(z_i|m)$. In this case, we already know the posterior, we wrote it down in equation \ref{eqn:posterior}. So, the ELBO formulation is telling us to choose the sampling distribution $q$ to be the posterior distribution once the distribution parameters have been determined.   
+   
+We can interrogate the ELBO a little more,  
+\begin{align}
+\mathcal{L}_m&=\mathbb{E}_{z_i' \sim q}\log {\left(p(m| z_i') \times \frac{p(z_i')}{q(z_i | m)}\right)},\nonumber\\
+%&=\mathbb{E}_{z_i' \sim q}\log{\left( p(m|z_i')\times \frac{p(z_i')}{q(z_i'| m)}\right)},\nonumber\\
+&=\sum_{i} w_i \log {\left(p(m| z_i') \times \frac{p(z_i')}{w_i}\right)},\nonumber\\
+&=\mathbb{E}_{z_i' \sim q}[\log {p(m| z_i)}]-D_{KL}[q(z_i| m)\|p(z_i)].
+\end{align}
+So by choosing the weights $w$ from the posterior distribution, \ref{eqn:posterior}, we can determine the parameters by maximizing the ELBO, $\mathcal{L}$ for this $w$. This is, as people like to say, a `chicken and egg problem' or as others call it the EM (Expectation - Maximization) algorithm. I'll proceed with the derivation a little more to write down formulae for the as yet unknown parameters, $\phi_i$, $\mu_i$, $\Sigma_i$, and $\Sigma_d$.
+Recalling that,
+\begin{equation}
+\log p(m|z_i)=-\frac{1}{2}\|m-\mu_u\|^2_{\Sigma_i^{-1}}-\frac{n}{2}\log{|\Sigma_i|},
+\end{equation}
+We have,
+\begin{equation}
+\mathcal{L}_m=-\sum_{i} \frac{w_i}{2} \left[\|m-\mu_i\|^2_{\Sigma_i^{-1}}+n\log{|\Sigma_i|} - \log{\phi_i}\right]-\mathcal{E},
+\end{equation}
+where $\mathcal{E}$ denotes the entropy (a constant for fixed $w$)
+\begin{equation}
+\mathcal{E}=\sum_i w_i \log{w_i}.
+\end{equation}
+This makes the full log-likelihood (including the data fitting term),
+\begin{align}
+\mathcal{L}=&\frac{1}{2}\|d-\Phi m\|_{\Sigma_d^{-1}}^2+\frac{n}{2}\log{|\Sigma_d|}\nonumber\\
+&+\sum_{i} \frac{w_i}{2} \left[\|m-\mu_i\|^2_{\Sigma_i^{-1}}+n\log{|\Sigma_i|} - \log{\phi_i}\right]+\alpha(\sum_i \phi_i-1).
+\end{align} 
+The last term is necessary to ensure the $\phi_i$ sum to one, to make it a true probability distribution. We note that we do not need positivity constraints here owing to the form of $w$.
+We want the $\argmin$ of $\mathcal{L}$, and the gradient is,
+\begin{align}
+\frac{\partial \mathcal{L}}{\partial \mu_i}&=\Sigma_i^{-1}(\sum_j w_{i,j}m_j -  \mu_i(\sum_j w_{i,j})),\\
+\frac{\partial \mathcal{L}}{\partial \Sigma_i^{-1}}&=\sum_j w_{i,j}(m_j-\mu_i)(m_j-\mu_i)^T-\Sigma_i(\sum_j w_{i,j}),\\
+\frac{\partial \mathcal{L}}{\partial \Sigma_d^{-1}}&=\sum_j (d_j-\Phi m_j)(d_j-\Phi m_j)^T-n\Sigma_d,\\
+\frac{\partial \mathcal{L}}{\partial \phi_i}&=-\frac{1}{\phi_i}\sum_j w_{i,j}+\alpha,\\
+\frac{\partial \mathcal{L}}{\partial \alpha}&=\sum_i \phi_i-1.
+\end{align}
+At the minimum we find,
+\begin{align}
+\mu_i &= \frac{\sum_j w_{i,j}m_j}{\sum_j w_{i,j}},\\
+\Sigma_i&=\frac{\sum_j w_{i,j}(m_j-\mu_i)(m_j-\mu_i)^T}{\sum_j w_{i,j}},\\
+\Sigma_d&=\frac{1}{n}\sum_j (d_j-\Phi m_j)(d_j-\Phi m_j)^T,\\
+\phi_i& = \frac{\sum_j w_{i,j}}{\sum_{i,j} w_{i,j}} 
+\end{align}
+This gives us an efficient method to determine the prior parameters $\mu_i$, $\Sigma_i$, see algorithm \ref{alg:em}. 
+\begin{algorithm}
+\caption{EM algorithm for spectral mixtures}\label{alg:em}
+\begin{algorithmic}
+\Require $m$, $d$, $K \geq 0$, $w_0$, $wtol$
+\State{$\Sigma_d \gets \frac{1}{n}\sum_j (d_j-\Phi m_j)(d_j-\Phi m_j)^T$}
+\State{$w \gets w_0$}
+\While{$|w-w'| > wtol}$ 
+\For{$1\le i\le K$} \Comment{M step}
+\State $\mu_i \gets \frac{\sum_j w_{i,j}m_j}{\sum_j w_{i,j}}$
+\State $\Sigma_i \gets \frac{\sum_j w_{i,j}(m_j-\mu_i)(m_j-\mu_i)^T}{\sum_j w_{i,j}}$
+\State $\phi_i \gets \frac{\sum_j w_{i,j}}{\sum_{i,j} w_{i,j}}$ 
+\EndFor
+\State $w' \gets w$
+\State $w \gets p(z | m)$ \Comment{E step}
+\EndWhile
+\end{algorithmic}
+\end{algorithm}
+It is worth noting that ignoring the issue of textures, physical theory already provides us with some prior spectral knowledge. For example, we know the average spectral reflectance of an `orange' object, or a sheet of metal, or white paint, ... . Therefore we can usually supply a dictionary of spectral responses for a scene without running the above. Furthermore, the covariances, $\Sigma_i$ can also be learned in a lab. A simple measurement is to estimate the channel noise sensitivity $\sigma_{\lambda}$ and from that we can estimate the diagonal variances $\sigma_i$ as $\mu_i\times\sigma_{\lambda}$. From this perspective, algorithm \ref{alg:em} is unnecessary, however it outlined a simple but efficient reconstruction algorithm which we can apply on raw RGB measurements.  
+\subsection{Extensions}
+An important extension is when we know the spectra at a subset of pixels, $J$. That is, for $j \in J$ we know,
+\begin{equation}
+w_{ij}=\begin{cases}
+1, \hspace{0.2cm} \textrm{if $i=k_j$},\\
+0, \hspace{0.2cm} \textrm{otherwise}.
+\end{cases}
+\end{equation}
+In this case the parameter updates for the M-step become,
+\begin{align}
+\mu_i &= \frac{\sum_{j \notin J} w_{i,j}m_j + \sum_{j \in J} [i=k_j]m_j}{\sum_{j \notin J} w_{i,j} + \sum_{j \in J} [i=k_j]},\\
+\Sigma_i&=\frac{\sum_{j \notin J} w_{i,j}(m_j-\mu_i)(m_j-\mu_i)^T+\sum_{j \in J} [i=k_j](m_j-\mu_i)(m_j-\mu_i)^T}{\sum_{j \notin J} w_{i,j} + \sum_{j \in J} [i=k_j]},\\
+\phi_i& = \frac{\sum_{j \notin J}w_{i,j}+ \sum_{j \in J}[i=k_j]}{\sum_{i,j \notin J} w_{i,j} + \sum_{i,j \in J} [i=k_j]}. 
+\end{align}
+This helps balance the expectation estimation and aids convergence.        
+\section{Gaussian mixtures from RGB data}\label{sec:rgb_mixture}
+Given RGB data d we can apply the EM algorithm to determine a hyperspectral prior. We need a preparatory result,
+
+\begin{theorem}\label{thm:marginal_gauss}
+If $d|m\sim \mathcal{N}(\Phi m, \Sigma_{d|m})$ and $m \sim \mathcal{N}(\mu_m, \Sigma_m)$ then 
+\begin{equation}
+d \sim \mathcal{N}(\Phi \mu_m, \Sigma_{d|m} + \Phi \Sigma_m \Phi^T).
+\end{equation}
+\end{theorem}  
+\begin{proof}
+By marginalization,
+\begin{equation}
+p(d)=\int_m p(d|m) p(m) dm.
+\end{equation}
+Now complete the square on the exponents, recombine and manipulate
+\end{proof}
+Given $n$ RGB pixels, we again pose a Gaussian mixture,
+\begin{equation}
+p(d|z_{i})\sim \mathcal{N}(\mu'_i, \Sigma'_i),
+\end{equation}
+and we note that from theorem \ref{thm:marginal_gauss} together with the remarks at the end of section \ref{sec:calibration} that we know the values $\mu'_i$ and $\Sigma'_i$. However, we do not know which spectra pixel $i$ corresponds too. This can be found from,
+\begin{equation}
+\phi_i = \frac{\sum_j w_{i,j}}{\sum_{i,j} w_{i,j}} 
+\end{equation}
+where 
+\begin{equation}
+w_i= p(z_i|m, \{\phi, \mu', \Sigma'\}).
+\end{equation}
+
+\subsection{Reconstruction}
+Once the weights $w$ and parameters $\phi_i$ are determined, we reconstruct $m$ from $d$ by minimizing the joint probability,
+\begin{align}
+\mathcal{J} &= \frac{1}{2}\|d-\Phi m\|^2_{\Sigma_d^{-1}}+\sum_i \frac{w_i}{2}\|m-\mu_{i}\|^2_{\Sigma_i^{-1}},\nonumber\\
+&= \frac{1}{2}\|W_d(d-\Phi m)\|^2_2+\frac{1}{2}\|m-\widehat{\mu}\|_{\widehat{\Sigma}^{-1}}^2.\label{eqn:recon_rgb_mixture}
+\end{align}
+where,
+\begin{align}
+\widehat{\Sigma}^{-1} &= \sum w_i \Sigma_i^{-1},\nonumber\\
+\widehat{\mu} &= \widehat{\Sigma}(\sum w_i \Sigma_i^{-1}\mu_i).
+\end{align}
+This equation can be solved very rapidly for $m$ by using the matrix inversion lemma \ref{lem:matrix_inv_trick}. The Hessian is,
+\begin{equation}
+H= \widehat{\Sigma}^{-1}+\Phi^TW_d^TW_d\Phi,
+\end{equation}
+so we apply the matrix inversion lemma with,
+\begin{align}
+P&=\widehat{\Sigma}^{-1},\\
+P^{-1}&=\widehat{\Sigma},\\
+A&=W_d\Phi
+\end{align}
+The work of this section can be condensed into the following algorithm
+\begin{algorithm}
+\caption{EM algorithm for Hyperspectral reconstruction from RGB data}\label{alg:em_rgb}
+\begin{algorithmic}
+\Require $d$, $K \geq 0$, $w_0$, $wtol$, $\Phi$, $\Sigma_{d|m}$, $\{ \mu_k , \Sigma_k : k \le K\}$
+\State{$\mu'_k \gets \Phi \mu_{k}$}
+\State{$\Sigma'_k \gets \Sigma_{d|m} + \Phi \Sigma_k \Phi^T$}
+\State{$w \gets w_0$}
+\While{$|w-w'| > wtol}$ 
+\For{$1\le k\le K$} \Comment{M step}
+\State $\phi_k \gets \frac{\sum_j w_{k,j}}{\sum_{k,j} w_{k,j}}$ 
+\EndFor
+\State $w' \gets w$
+\State $w \gets p(z | m, \{\phi, \mu', \Sigma'\})$ \Comment{E step}
+\EndWhile
+\State $\widehat{\Sigma}^{-1} \gets \sum w_i \Sigma_i^{-1}$
+\State $\widehat{\mu} \gets \widehat{\Sigma}(\sum w_i \Sigma_i^{-1}\mu_i)$
+\State $m \gets \argmin_m J(m | d, \Phi, \Sigma_{d|m},\widehat{\mu}, \widehat{\Sigma})$
+\end{algorithmic}
+\end{algorithm}
+\subsection{Nearest neighbour constraint}However, we want to ensure that $q(z_{ij}| d_{j}$ is similar to each of its neighbours. This means we need to incorporate a TV constraint. Denoting,
+\begin{align}
+w_i &= q(z_i | d), \\
+v_i &= p(z_i | d), 
+\end{align}
+we want to minimize the constrained KL divergence over $w$,
+\begin{equation}
+\mathcal{L}(w)=D_{KL}[w\|v]+\lambda \textrm{TV}(w) + \sum_{j}\alpha_j (\sum_i w_{ij} -1).
+\end{equation}
+When this is done, the additional mixing parameter $\phi_i$ which is scene dependent, can be determined as before,
+\begin{equation}
+\phi_i= \frac{\sum_{j} w_{ij}}{\sum_{i,j} w_{ij}}.
+\end{equation} 
+
+This is the Larangian splitting
+\begin{equation}
+\mathcal{L}(w)=D_{KL}[w\|v]+\lambda \|z\|_1 + \frac{\rho}{2} \|z-Dw\|_2^2+\sum_{j}\alpha_j (\sum_i w_{ij} -1).
+\end{equation}
+The Lambert function is required here.
+
+
+\section{Testing}
+Given an image we have outlined a sequence of algorithms we would like to test in order to complexity,
+\begin{itemize}
+\item Inversion with a Tikhonov constraint, section \ref{sec:bayes}, equation \ref{eqn:TV_l2_constraint} with $\beta =0$.
+\item Reconstruction with a Gaussian mixture model, section \ref{sec:rgb_mixture}, equation \ref{eqn:recon_rgb_mixture}
+\item Reconstruction with a Tikhonov constraint and TV regularization, section \ref{sec:bayes}, equation \ref{eqn:TV_l2_constraint} (algorithm \ref{alg:em_rgb}).
+\item Reconstruction with a Gaussian mixture model and a TV regularization, section \ref{sec:rgb_mixture}, equation \ref{eqn:recon_rgb_mixture} with an additional TV term (algorithm \ref{alg:em_rgb} with TV in reconstruction) 
+\item Reconstruction with a reflectance constraint and a TV regularization, section \ref{sec:foundation}, equation \ref{eqn:TV_general}
+\end{itemize}
+We would compare these for,
+\begin{itemize}
+\item Runtime.
+\item Reconstruction accuracy, eg PSNR, spectral angle against ground truth.
+\item Artefacts on unseen data.
+\end{itemize} 
+
+\begin{thebibliography}{1}
+\bibitem[ADMM]{admm}
+S. Boyd, N. Parikh, E. Chu, B. Peleato, and J. Eckstein. ``Distributed Optimization and Statistical
+Learning via the Alternating Direction Method of Multipliers'', in \emph{Foundations and Trends in
+Machine Learning}, Vol. 3, No. 1 (2010) pg 1–122. 
+\url{https://web.stanford.edu/~boyd/papers/pdf/admm_distr_stats.pdf} 
+\end{thebibliography}
+
+\end{document}
